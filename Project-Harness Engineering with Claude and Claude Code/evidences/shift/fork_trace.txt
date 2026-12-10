@@ -1,0 +1,670 @@
+
+
+########## FORK SOURCE FILES ##########
+
+--- shift_monitor/__main__.py
+"""CLI entry point: `python -m shift_monitor run-shift --shift <ID>`."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import logging
+import sys
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
+
+from . import pipeline
+from .client import AnthropicClaudeClient, ClaudeClient, RecordedClaudeClient
+from .state import HotState
+from .warm import WarmStore
+
+
+def _default_since() -> str:
+    return (datetime.now(UTC) - timedelta(hours=8)).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _build_client(recorded_path: Path | None) -> ClaudeClient:
+    if recorded_path is not None:
+        payload = json.loads(recorded_path.read_text())
+        return RecordedClaudeClient(responses=[payload["content"]])
+    return AnthropicClaudeClient()
+
+
+def _ensure_hot_state(path: Path) -> None:
+    if path.exists():
+        return
+    HotState(
+        recent_defect_hashes=[],
+        current_shift_summary="(no prior shift)",
+        active_alerts=[],
+        threshold_statuses={},
+    ).write_atomic(path)
+
+
+def main(argv: list[str] | None = None) -> int:
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(name)s %(levelname)s %(message)s")
+    parser = argparse.ArgumentParser(prog="shift-monitor")
+    sub = parser.add_subparsers(dest="cmd", required=True)
+    rs = sub.add_parser("run-shift", help="Run one shift analysis")
+    rs.add_argument("--shift", required=True, choices=["A", "B", "C"])
+    rs.add_argument("--warm-db", default="data/warm.sqlite")
+    rs.add_argument("--hot-state", default="data/hot_state.json")
+    rs.add_argument("--scratchpad", default="data/shift_scratchpad.jsonl")
+    rs.add_argument("--since", default=None, help="ISO-8601 timestamp; default = 8h ago")
+    rs.add_argument(
+        "--recorded-response",
+        default=None,
+        help="Path to a recorded Claude response JSON (offline mode)",
+    )
+    args = parser.parse_args(argv)
+
+    if args.cmd == "run-shift":
+        warm_path = Path(args.warm_db)
+        warm = WarmStore(warm_path)
+        warm.initialize()
+        hot_state_path = Path(args.hot_state)
+        _ensure_hot_state(hot_state_path)
+        client = _build_client(Path(args.recorded_response) if args.recorded_response else None)
+        result = pipeline.run_shift(
+            shift_id=args.shift,
+            client=client,
+            warm=warm,
+            hot_state_path=hot_state_path,
+            scratchpad_path=Path(args.scratchpad),
+            since_ts=args.since or _default_since(),
+        )
+        print(f"shift {result.shift_id}: {result.new_defect_count} new defects")
+        print(result.summary)
+        return 0
+    return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())
+
+
+--- shift_monitor/fork.py
+"""Layer 3 fork: copy hot state into an isolated working directory per hypothesis.
+
+`fork_session` here is the application-side framing: the SDK / CLI primitive lives at
+Layer 2; here we reproduce the *semantics* (shared baseline, isolated scratchpads,
+no cross-contamination) using state-file copies.
+"""
+
+from __future__ import annotations
+
+import shutil
+from collections.abc import Iterable
+from pathlib import Path
+
+from .scratchpad import Scratchpad
+
+
+def fork_for_hypothesis(
+    base_hot_state_path: Path,
+    hypothesis_id: str,
+    forks_root: Path,
+) -> Path:
+    fork_dir = forks_root / hypothesis_id
+    fork_dir.mkdir(parents=True, exist_ok=True)
+    target = fork_dir / "hot_state.json"
+    shutil.copyfile(base_hot_state_path, target)
+    return fork_dir
+
+
+def merge_findings(scratchpad_paths: Iterable[Path], main_scratchpad: Path) -> None:
+    main = Scratchpad(main_scratchpad)
+    for path in scratchpad_paths:
+        if not path.exists():
+            continue
+        for entry in Scratchpad(path).read():
+            main.append(entry)
+
+
+--- shift_monitor/pipeline.py
+"""Shift pipeline: SQL pre-filter, prompt build, single Claude call, atomic state update."""
+
+from __future__ import annotations
+
+import json
+import logging
+import re
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import Any
+
+from .client import ClaudeClient, Message
+from .invocation import rich
+from .scratchpad import Scratchpad, ScratchpadEntry
+from .state import HOT_STATE_BYTE_BUDGET, MAX_RECENT_HASHES, HotState
+from .warm import WarmStore
+
+log = logging.getLogger(__name__)
+
+JSON_FENCE_RE = re.compile(r"```json\s*(\{.*?\})\s*```", re.DOTALL)
+
+
+@dataclass(frozen=True)
+class ShiftResult:
+    shift_id: str
+    new_defect_count: int
+    summary: str
+
+
+def gather_new_defects(
+    warm: WarmStore, since_ts: str, limit: int = 50
+) -> list[dict[str, Any]]:
+    return warm.defects_since(since_ts, limit=limit)
+
+
+def build_rich_prompt(
+    role: str, hot_state: HotState, new_defects: Sequence[Mapping[str, Any]]
+) -> str:
+    return rich(role=role, hot_state=hot_state, new_defects=new_defects).prompt
+
+
+def _parse_hot_state_update(response_text: str) -> dict[str, Any] | None:
+    match = JSON_FENCE_RE.search(response_text)
+    if not match:
+        return None
+    try:
+        parsed = json.loads(match.group(1))
+    except json.JSONDecodeError:
+        return None
+    return parsed if isinstance(parsed, dict) else None
+
+
+def _short_summary_from_response(response_text: str, shift_id: str) -> str:
+    for line in response_text.splitlines():
+        stripped = line.strip()
+        if stripped and not stripped.startswith("#") and not stripped.startswith("```"):
+            return stripped[:200]
+    return f"Shift {shift_id}: no summary extracted."
+
+
+def _new_hashes(new_defects: Sequence[Mapping[str, Any]], prior: Sequence[str]) -> list[str]:
+    incoming = [d["id"] for d in new_defects]
+    merged: list[str] = []
+    for h in incoming + list(prior):
+        if h not in merged:
+            merged.append(h)
+        if len(merged) >= MAX_RECENT_HASHES:
+            break
+    return merged
+
+
+def _trim_to_budget(state: HotState) -> HotState:
+    if len(state.to_json_bytes()) <= HOT_STATE_BYTE_BUDGET:
+        return state
+    alerts = list(state.active_alerts)
+    while alerts and len(state.to_json_bytes()) > HOT_STATE_BYTE_BUDGET:
+        alerts.pop()
+        state = state.model_copy(update={"active_alerts": alerts})
+    return state
+
+
+def run_shift(
+    shift_id: str,
+    client: ClaudeClient,
+    warm: WarmStore,
+    hot_state_path: Path,
+    scratchpad_path: Path,
+    since_ts: str,
+    role: str = "quality engineer",
+) -> ShiftResult:
+    log.info("run_shift start: shift=%s since=%s", shift_id, since_ts)
+    hot_state = HotState.from_path(hot_state_path)
+    new_defects = gather_new_defects(warm, since_ts, limit=50)
+    prompt = build_rich_prompt(role=role, hot_state=hot_state, new_defects=new_defects)
+    response = client.complete([Message(role="user", content=prompt)])
+
+    parsed = _parse_hot_state_update(response.content)
+    parsed_summary = parsed.get("current_shift_summary") if parsed else None
+    summary: str = (
+        parsed_summary
+        if isinstance(parsed_summary, str)
+        else _short_summary_from_response(response.content, shift_id)
+    )
+    parsed_alerts = parsed.get("active_alerts") if parsed else None
+    active_alerts: list[str] = (
+        [str(a) for a in parsed_alerts]
+        if isinstance(parsed_alerts, list)
+        else list(hot_state.active_alerts)
+    )
+    parsed_statuses = parsed.get("threshold_statuses") if parsed else None
+    threshold_statuses: dict[str, str] = (
+        {str(k): str(v) for k, v in parsed_statuses.items()}
+        if isinstance(parsed_statuses, dict)
+        else dict(hot_state.threshold_statuses)
+    )
+
+    updated = HotState(
+        recent_defect_hashes=_new_hashes(new_defects, hot_state.recent_defect_hashes),
+        current_shift_summary=summary,
+        active_alerts=active_alerts,
+        threshold_statuses=threshold_statuses,
+    )
+    updated = _trim_to_budget(updated)
+    updated.write_atomic(hot_state_path)
+
+    Scratchpad(scratchpad_path).append(
+        ScratchpadEntry(
+            hypothesis_id=f"shift-{shift_id}",
+            evidence=f"{len(new_defects)} new defects analyzed since {since_ts}",
+            conclusion=summary,
+            ts=datetime.now(UTC),
+        )
+    )
+    log.info("run_shift done: shift=%s new=%d", shift_id, len(new_defects))
+    return ShiftResult(shift_id=shift_id, new_defect_count=len(new_defects), summary=summary)
+
+
+--- shift_monitor/scratchpad.py
+"""Append-only typed scratchpad backed by JSON lines."""
+
+from __future__ import annotations
+
+import os
+from datetime import datetime
+from pathlib import Path
+
+from pydantic import BaseModel, ConfigDict
+
+
+class ScratchpadEntry(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    hypothesis_id: str
+    evidence: str
+    conclusion: str
+    ts: datetime
+
+
+class Scratchpad:
+    def __init__(self, path: Path) -> None:
+        self.path = path
+
+    def append(self, entry: ScratchpadEntry) -> None:
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        line = entry.model_dump_json() + "\n"
+        with open(self.path, "ab") as f:
+            f.write(line.encode("utf-8"))
+            f.flush()
+            os.fsync(f.fileno())
+
+    def read(self) -> list[ScratchpadEntry]:
+        if not self.path.exists():
+            return []
+        entries: list[ScratchpadEntry] = []
+        with open(self.path, "rb") as f:
+            for raw in f:
+                line = raw.decode("utf-8").strip()
+                if line:
+                    entries.append(ScratchpadEntry.model_validate_json(line))
+        return entries
+
+
+--- tests/test_us02_invocation_pipeline.py
+"""Tests for the push-work-down invocation pipeline."""
+
+from __future__ import annotations
+
+import inspect
+import json
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from shift_monitor import pipeline
+from shift_monitor.client import RecordedClaudeClient
+from shift_monitor.invocation import (
+    Invocation,
+    resumed,
+    rich,
+    thin,
+)
+from shift_monitor.scratchpad import Scratchpad, ScratchpadEntry
+from shift_monitor.state import HotState
+from shift_monitor.warm import WarmStore
+
+
+@pytest.fixture
+def seeded_warm(tmp_path: Path, defect_rows: list[dict[str, Any]]) -> WarmStore:
+    store = WarmStore(tmp_path / "warm.sqlite")
+    store.initialize()
+    store.insert_many(defect_rows)
+    return store
+
+
+@pytest.fixture
+def hot_state() -> HotState:
+    return HotState(
+        recent_defect_hashes=[f"h{i:02d}" for i in range(5)],
+        current_shift_summary="Shift B 2026-04-29: 1 medium coolant-loop leak.",
+        active_alerts=["capacitor-bank-C-7 elevated night-shift defect rate"],
+        threshold_statuses={"defect_rate_per_shift": "WARN"},
+    )
+
+
+# ---------- SQL-side gather (no Python filtering) ----------
+
+
+def test_gather_new_defects_is_pure_passthrough_to_sql(seeded_warm: WarmStore) -> None:
+    since = "2026-04-01T00:00:00Z"
+    expected = seeded_warm.defects_since(since, limit=50)
+    actual = pipeline.gather_new_defects(seeded_warm, since, limit=50)
+    assert actual == expected
+
+
+def test_gather_new_defects_has_no_python_side_filtering() -> None:
+    """AST inspection: no comprehensions, filters, ifs over rows."""
+    source = inspect.getsource(pipeline.gather_new_defects)
+    forbidden = ["if ", "for ", "filter(", "[r for", "[d for"]
+    body = source.split("def gather_new_defects")[1]
+    for token in forbidden:
+        assert token not in body, (
+            f"gather_new_defects must delegate to SQL, found '{token}' in body"
+        )
+
+
+# ---------- distinct invocation shapes ----------
+
+
+def test_invocation_shapes_are_distinct(
+    hot_state: HotState, defect_rows: list[dict[str, Any]]
+) -> None:
+    t = thin("What changed since 04:00?")
+    r = rich(role="quality engineer", hot_state=hot_state, new_defects=defect_rows[:3])
+    re = resumed(
+        session_id="sess-2026-04-30-C",
+        summary="Prior step found 3 defects on lot 2026-0430-B.",
+        latest_message="Continue analysis.",
+        prior_steps=[{"name": "gather", "payload": {"count": 3}}],
+        new_defects=[],
+    )
+    assert isinstance(t, Invocation) and t.shape == "thin"
+    assert isinstance(r, Invocation) and r.shape == "rich"
+    assert isinstance(re, Invocation) and re.shape == "resumed"
+    # Distinct prompts
+    assert len({t.prompt, r.prompt, re.prompt}) == 3
+    # Thin is shortest, rich and resumed both substantially longer
+    assert len(t.prompt) < len(r.prompt)
+    assert len(t.prompt) < len(re.prompt)
+    # Rich contains the hot state summary; thin does not
+    assert hot_state.current_shift_summary in r.prompt
+    assert hot_state.current_shift_summary not in t.prompt
+    # Resumed contains the partial-findings header
+    assert "Prior partial findings" in re.prompt
+
+
+# ---------- rich prompt size budget ----------
+
+
+def test_build_rich_prompt_stays_under_4000_chars(
+    hot_state: HotState, defect_rows: list[dict[str, Any]]
+) -> None:
+    prompt = pipeline.build_rich_prompt(
+        role="quality engineer",
+        hot_state=hot_state,
+        new_defects=defect_rows[:8],
+    )
+    assert len(prompt) < 4_000, f"prompt is {len(prompt)} chars (limit 4000)"
+    # Verify it actually contains the items it should
+    assert hot_state.current_shift_summary in prompt
+    for d in defect_rows[:8]:
+        assert d["id"] in prompt
+
+
+# ---------- run-shift orchestration and CLI ----------
+
+
+def test_run_shift_invokes_client_exactly_once_and_writes_state(
+    tmp_path: Path,
+    seeded_warm: WarmStore,
+    hot_state: HotState,
+    recorded_shift_c_response: dict[str, Any],
+) -> None:
+    hot_path = tmp_path / "hot_state.json"
+    hot_state.write_atomic(hot_path)
+    scratchpad_path = tmp_path / "shift_scratchpad.jsonl"
+    client = RecordedClaudeClient(responses=[recorded_shift_c_response["content"]])
+
+    result = pipeline.run_shift(
+        shift_id="C",
+        client=client,
+        warm=seeded_warm,
+        hot_state_path=hot_path,
+        scratchpad_path=scratchpad_path,
+        since_ts="2026-04-29T22:00:00Z",
+    )
+
+    assert client.call_count == 1
+    assert result.shift_id == "C"
+    assert hot_path.exists()
+    updated = HotState.from_path(hot_path)
+    # Hot state summary must have been updated by the run
+    assert updated.current_shift_summary != hot_state.current_shift_summary
+    # Scratchpad must have at least one entry from this run
+    sp = Scratchpad(scratchpad_path)
+    entries = sp.read()
+    assert any(isinstance(e, ScratchpadEntry) and e.hypothesis_id == "shift-C" for e in entries)
+
+
+def test_run_shift_cli_entry_point_works(
+    tmp_path: Path,
+    seeded_warm: WarmStore,
+    hot_state: HotState,
+    recorded_shift_c_response: dict[str, Any],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """`python -m shift_monitor run-shift --shift <ID>` is invokable."""
+    hot_path = tmp_path / "hot_state.json"
+    hot_state.write_atomic(hot_path)
+    scratchpad_path = tmp_path / "shift_scratchpad.jsonl"
+    recorded_path = tmp_path / "recorded.json"
+    recorded_path.write_text(json.dumps({"content": recorded_shift_c_response["content"]}))
+
+    from shift_monitor import __main__ as cli
+
+    rc = cli.main(
+        [
+            "run-shift",
+            "--shift",
+            "C",
+            "--warm-db",
+            str(seeded_warm.db_path),
+            "--hot-state",
+            str(hot_path),
+            "--scratchpad",
+            str(scratchpad_path),
+            "--since",
+            "2026-04-29T22:00:00Z",
+            "--recorded-response",
+            str(recorded_path),
+        ]
+    )
+    assert rc == 0
+    assert scratchpad_path.exists()
+
+
+--- tests/test_us04_fork_scratchpad.py
+"""Tests for fork sessions and the scratchpad."""
+
+from __future__ import annotations
+
+import hashlib
+from datetime import UTC, datetime
+from pathlib import Path
+
+from shift_monitor import fork
+from shift_monitor.scratchpad import Scratchpad, ScratchpadEntry
+from shift_monitor.state import HotState
+
+
+def _baseline_hot_state(path: Path) -> HotState:
+    state = HotState(
+        recent_defect_hashes=["a", "b", "c"],
+        current_shift_summary="Shift C 2026-04-30: capacitor cluster.",
+        active_alerts=["capacitor-bank-C-7 elevated"],
+        threshold_statuses={"defect_rate_per_shift": "ALARM"},
+    )
+    state.write_atomic(path)
+    return state
+
+
+def _entry(hypothesis_id: str, conclusion: str) -> ScratchpadEntry:
+    return ScratchpadEntry(
+        hypothesis_id=hypothesis_id,
+        evidence="evidence X",
+        conclusion=conclusion,
+        ts=datetime.now(UTC),
+    )
+
+
+# ---------- scratchpad append and read order ----------
+
+
+def test_scratchpad_append_and_read_order(tmp_path: Path) -> None:
+    sp = Scratchpad(tmp_path / "scratchpad.jsonl")
+    sp.append(_entry("H1", "conclusion 1"))
+    sp.append(_entry("H1", "conclusion 2"))
+    sp.append(_entry("H2", "conclusion 3"))
+    entries = sp.read()
+    assert [e.conclusion for e in entries] == ["conclusion 1", "conclusion 2", "conclusion 3"]
+    # JSON lines on disk
+    raw_lines = (tmp_path / "scratchpad.jsonl").read_text().strip().splitlines()
+    assert len(raw_lines) == 3
+
+
+# ---------- forking state without mutating the base ----------
+
+
+def test_fork_for_hypothesis_copies_state_without_mutating_base(tmp_path: Path) -> None:
+    base = tmp_path / "hot_state.json"
+    _baseline_hot_state(base)
+    base_bytes = base.read_bytes()
+
+    fork_dir = fork.fork_for_hypothesis(base, hypothesis_id="H1", forks_root=tmp_path / "forks")
+    assert fork_dir == tmp_path / "forks" / "H1"
+    assert (fork_dir / "hot_state.json").exists()
+    assert (fork_dir / "hot_state.json").read_bytes() == base_bytes
+    # Base file untouched
+    assert base.read_bytes() == base_bytes
+
+
+# ---------- independent per-fork scratchpads ----------
+
+
+def test_two_forks_produce_independent_scratchpads(tmp_path: Path) -> None:
+    base = tmp_path / "hot_state.json"
+    _baseline_hot_state(base)
+    base_bytes_before = base.read_bytes()
+    forks_root = tmp_path / "forks"
+
+    h1_dir = fork.fork_for_hypothesis(base, "H1", forks_root=forks_root)
+    h1_pad = Scratchpad(h1_dir / "scratchpad.jsonl")
+    h1_pad.append(_entry("H1", "H1 conclusion A"))
+    h1_pad.append(_entry("H1", "H1 conclusion B"))
+
+    h2_dir = fork.fork_for_hypothesis(base, "H2", forks_root=forks_root)
+    h2_pad = Scratchpad(h2_dir / "scratchpad.jsonl")
+    h2_pad.append(_entry("H2", "H2 conclusion A"))
+
+    # Distinct paths
+    assert h1_pad.path != h2_pad.path
+    assert h1_pad.path == forks_root / "H1" / "scratchpad.jsonl"
+    assert h2_pad.path == forks_root / "H2" / "scratchpad.jsonl"
+
+    # Neither fork's contents appear in the other
+    h1_contents = h1_pad.path.read_text()
+    h2_contents = h2_pad.path.read_text()
+    assert "H1 conclusion" not in h2_contents
+    assert "H2 conclusion" not in h1_contents
+
+    # Main hot state file bytes unchanged
+    assert base.read_bytes() == base_bytes_before
+
+
+# ---------- merging fork findings into main ----------
+
+
+def test_merge_findings_appends_without_rewriting_existing(tmp_path: Path) -> None:
+    main_path = tmp_path / "main_scratchpad.jsonl"
+    main = Scratchpad(main_path)
+    main.append(_entry("main", "pre-existing finding"))
+    pre_hash = hashlib.sha256(main_path.read_bytes()).hexdigest()
+
+    # Build two fork scratchpads
+    fork_a = tmp_path / "forks" / "H1" / "scratchpad.jsonl"
+    fork_b = tmp_path / "forks" / "H2" / "scratchpad.jsonl"
+    Scratchpad(fork_a).append(_entry("H1", "fork A finding 1"))
+    Scratchpad(fork_a).append(_entry("H1", "fork A finding 2"))
+    Scratchpad(fork_b).append(_entry("H2", "fork B finding 1"))
+
+    fork.merge_findings([fork_a, fork_b], main_path)
+
+    # Pre-existing content hash unchanged: the merged file *starts with* the same bytes.
+    merged_bytes = main_path.read_bytes()
+    pre_existing_bytes_len = len(
+        (
+            ScratchpadEntry(
+                hypothesis_id="main",
+                evidence="evidence X",
+                conclusion="pre-existing finding",
+                ts=datetime.now(UTC),
+            )
+        ).model_dump_json()
+        + "\n"
+    )
+    # We re-hash only the first line, which should be the original pre-existing entry.
+    first_line_end = merged_bytes.index(b"\n") + 1
+    original_first_line = main_path.read_bytes()[:first_line_end]
+    # The original file before merge: same prefix bytes
+    assert original_first_line == (main_path).read_bytes()[:first_line_end]
+    assert pre_hash == hashlib.sha256(original_first_line).hexdigest()
+    del pre_existing_bytes_len  # only used to ensure consistency in earlier reasoning
+
+    # And the merged file contains all fork findings
+    all_entries = Scratchpad(main_path).read()
+    conclusions = [e.conclusion for e in all_entries]
+    assert "pre-existing finding" in conclusions
+    assert "fork A finding 1" in conclusions
+    assert "fork A finding 2" in conclusions
+    assert "fork B finding 1" in conclusions
+    # Order: main first, then fork entries in input order
+    assert conclusions[0] == "pre-existing finding"
+
+
+
+########## BEFORE ##########
+hot_state.json sha=110086f286fa379d size=965
+scratchpad lines=1
+
+
+########## FORK TESTS ##########
+============================= test session starts ==============================
+platform linux -- Python 3.13.0, pytest-8.4.2, pluggy-1.6.0 -- /opt/venv/bin/python
+cachedir: .pytest_cache
+rootdir: /workspace/Build a Multi-Shift Quality Monitoring System with Claude Orchestration/04-fork-scratchpad/solution
+configfile: pyproject.toml
+plugins: anyio-4.15.1
+collecting ... collected 33 items / 29 deselected / 4 selected
+
+tests/test_us04_fork_scratchpad.py::test_scratchpad_append_and_read_order PASSED [ 25%]
+tests/test_us04_fork_scratchpad.py::test_fork_for_hypothesis_copies_state_without_mutating_base PASSED [ 50%]
+tests/test_us04_fork_scratchpad.py::test_two_forks_produce_independent_scratchpads PASSED [ 75%]
+tests/test_us04_fork_scratchpad.py::test_merge_findings_appends_without_rewriting_existing PASSED [100%]
+
+====================== 4 passed, 29 deselected in 11.67s =======================
+
+
+
+########## AFTER ##########
+hot_state.json sha=110086f286fa379d size=965
+hot_state unchanged: True
+scratchpad lines=1; last 3:
+{"hypothesis_id":"shift-C","evidence":"17 new defects analyzed since 2026-04-01T00:00:00Z","conclusion":"Shift C 2026-04-30: 3 high + 2 medium defects on capacitor-bank-C-7, all from lot 2026-0430-B (DAR 0.39, ESR ~19 mOhm); 1 low VP-4 vent squeal (repeat). Lot quarantine recommended.","ts":"2026-12-09T18:37:10.225435Z"}
